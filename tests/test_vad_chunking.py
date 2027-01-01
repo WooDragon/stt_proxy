@@ -189,3 +189,35 @@ class TestResampleLinear:
         assert abs(len(result) - 2000) <= 1
 
 
+class TestSpeechFrameFlags:
+    """Test _speech_frame_flags / has_speech (VAD gate for forced alignment)."""
+
+    def test_one_flag_per_full_frame(self):
+        """960 samples = 2 full 30ms frames → 2 bool flags."""
+        from patches.vad_chunking import _speech_frame_flags
+        flags = _speech_frame_flags(np.zeros(960, dtype=np.float32))
+        assert len(flags) == 2
+        assert flags.dtype == bool
+
+    def test_shorter_than_one_frame_is_empty(self):
+        """Audio shorter than one frame → empty flag array, no crash."""
+        from patches.vad_chunking import _speech_frame_flags
+        flags = _speech_frame_flags(np.zeros(100, dtype=np.float32))
+        assert len(flags) == 0
+
+    def test_has_speech_false_for_silence(self):
+        from patches.vad_chunking import has_speech
+        assert has_speech(np.zeros(16000)) is False
+
+    def test_has_speech_false_for_short_audio(self):
+        from patches.vad_chunking import has_speech
+        assert has_speech(np.zeros(100, dtype=np.float32)) is False
+
+    def test_has_speech_true_for_noise(self):
+        """Loud white noise is flagged as speech by webrtcvad (mode 3)."""
+        from patches.vad_chunking import has_speech
+        rng = np.random.RandomState(42)
+        wav = rng.uniform(-0.8, 0.8, 16000).astype(np.float32)
+        assert has_speech(wav) is True
+
+

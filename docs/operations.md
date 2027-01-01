@@ -198,12 +198,66 @@ sudo powermetrics --samplers gpu_power -n 5 -i 1000
 - M1 Max 32GB / M1 Ultra 64GB：可支持 4-8 worker
 - 即使内存充足，Metal GPU 命令队列仍串行，实际提速受限于 GPU 总吞吐
 
+## 强制对齐（字级时间戳）
+
+给定同一段音频和已有转写文本，返回逐字/词的起止秒（声学对齐）。复用 `POST /v1/audio/transcriptions`，不新增端点，不改变默认 ASR 响应。
+
+- 支持版本：mlx-audio 0.6.13，模型 `mlx-community/Qwen3-ForcedAligner-0.6B-8bit`（约 1.2GB，首次使用自动下载到 `models/`）
+- 请求：`stream=false`、`diarize=false`（或省略）、`language=Chinese`（省略时 wrapper 默认 Chinese；上游默认是 English）、`text=<原始转写文本>`（必填）
+
+```bash
+curl -X POST http://localhost:10241/v1/audio/transcriptions \
+  -F file=@clip.wav \
+  -F model=mlx-community/Qwen3-ForcedAligner-0.6B-8bit \
+  -F language=Chinese \
+  -F stream=false \
+  -F 'text=今天天气很好。明天去公园，明天去公园。'
+```
+
+响应（`application/x-ndjson`，单行 JSON）：
+
+```json
+{"items": [{"text": "今", "start_time": 0.96, "end_time": 1.2}, {"text": "天", "start_time": 1.2, "end_time": 1.44}]}
+```
+
+### 格式与语义
+
+- 单位：秒；相对本次上传音频零点；保留 3 位小数；时间网格为模型的 80 ms（`timestamp_segment_time`），不是毫秒精度。
+- 粒度：中文按单字；连续英文字母/数字聚成一个 token（如 `GPT-4 是 AI` → `GPT`,`4`,`是`,`AI`）；标点与空白不进入 items。
+- 语言范围：契约只对 `language=Chinese`（默认值）保证。英文等空格分词语言的分词会删除标点，items 可能不再是原文连续子串，游标回指不保证。日语、韩语需要未随本项目安装的分词依赖（`nagisa` / `soynlp`），当前返回 500。
+- 回指原文：items 是按原文顺序出现的连续子串（跳过标点空白）。从左到右用游标 `text.find(item["text"], pos)` 映射回原文下标；重复短语按出现顺序一一对应（游标法可区分第二次出现）。
+- 可用于定位的只有对齐响应的 `items[].start_time / end_time`（声学对齐）：
+  - ASR 响应的 `segments[].start/end` 是 VAD 分块边界（chunk 级，默认 `chunk_duration=30s`），不能用于句级定位；
+  - 流式响应逐 token 的 `start/end` 不是声学对齐（多为 null 或整段值），不能用于定位。
+- 无置信度分数：`items` 只有 `text / start_time / end_time`。非 null 只表示时间戳未被修复，不代表文本识别正确；文本与音频不符时仍可能给出单调但错误的时间。
+
+### 失败与回退语义
+
+- 时间为 `null`：该 item 的起止不可信。上游 `fix_timestamp` 改写乱序时间戳时，该 item 的 `start_time` 与 `end_time` 都置 null；VAD（webrtcvad mode 3，30ms 帧）判定整段无语音帧时返回 200，所有 items 时间为 null（噪声/音乐可能通过 VAD 检查）。
+- 客户端规则：没有 `items`，或 item 时间为 `null` → 退回粗粒度（ASR `segments`）。
+- 传 ASR 模型（如 `Qwen3-ASR-1.7B-8bit`）加 `text`：`text` 被忽略，返回普通转写（无 `items`），行为不变。
+- 400：缺 `text` / 空白 / 纯标点（分词后为空）；`stream=true` 或 `diarize=true` 用于对齐模型；音频超过 300 s（detail：`Audio exceeds forced-aligner limit of 300s; ...`）。
+- 首次加载顺序：`stream=true` / `diarize=true` 的 400 要等对齐模型加载后才能判定（识别对齐模型依赖已加载实例），因此模型尚未加载时，若 GPU 锁等待超过 `GPU_LOCK_TIMEOUT`，可能先返回 503。
+- 空文件/坏音频 → 422（与 ASR 相同）。
+- 长音频：单次 ≤300 s。客户端按 ASR `segments` 整段合并成 ≤300 s 的窗口（不拆段内文本），逐窗请求，全局时间 = 窗口起点 + item 时间；建议窗口 ≤180 s 留余量。
+
+### 实测（2027-01-02，163.13）
+
+- 测试音频：`say -v Tingting` 合成“今天天气很好。”与“明天去公园。”，拼成 前导静音 1.0 s + s1 + 0.5 s + s2 + 0.5 s + 同句重复 + 0.5 s（总 6.81 s），参考边界来自构造时的采样位置。ASR 转写：`今天天气很好。明天去公园，明天去公园。`
+- 对齐 vs 参考（边界误差，起/止）：
+  - 今天天气很好：[1.00, 2.63] → [0.96, 2.64]，0.04 / 0.01 s
+  - 明天去公园（第一次）：[3.13, 4.47] → [3.12, 4.48]，0.01 / 0.01 s
+  - 明天去公园（第二次）：[4.97, 6.31] → [4.96, 6.32]，0.01 / 0.01 s
+- 所有时间单调、在 [0, 时长] 内且落在 80 ms 网格上；游标回指定位到第二次出现。
+- 文本与音频不符（文本“明天去公园。”配整段音频）：返回 200，部分 item 为 null（被修复标记），其余仍给出时间——null 不能证明文本与音频匹配。
+- 首次对齐请求包含模型加载耗时 2.98 s，期间 `/v1/models` 毫秒级响应（加载已移出 event loop）。
+
 ## HTTP 错误码参考
 
 | 状态码 | 含义 | 客户端处理 | 示例场景 |
 |--------|------|-----------|----------|
 | 200 | 成功 | 正常处理 | — |
-| 400 | 请求参数冲突 | 修正请求 | `stream=true` + `diarize=true` |
+| 400 | 请求参数冲突 | 修正请求 | `stream=true` + `diarize=true`；对齐模型缺 `text`/纯标点、超 300 s、`stream=true` 或 `diarize=true` |
 | 413 | 上传文件超限 | 分段或压缩 | 文件大小超过 `MAX_UPLOAD_BYTES`（默认 500MB） |
 | 422 | 请求格式/内容无效 | 跳过该文件 | 缺少 `model` 参数；坏音频文件（格式不支持、解码失败） |
 | 500 | 服务内部错误 | 等待后重试 | ffmpeg 未安装、模型加载失败、未知异常 |
@@ -319,6 +373,7 @@ Apple Silicon 各芯片推理速度预期（Qwen3-ASR-1.7B-8bit）：
 | `audio_io_fix.py` | 将 .amr/.awb 路由到 ffmpeg（上游 read() 不支持），透传 sample_rate/nchannels/duration | 0.6.x（上游仍不支持 AMR/AWB） | 上游 read() 原生支持 AMR/AWB |
 | `generate_enhance.py` | language 默认 Chinese（原 English）；注入 repetition_penalty 抑制重复幻觉；回填 STTOutput.language | <=0.3.1 | 上游修正默认 language 且回填 output.language |
 | `vad_chunking.py` | 用 webrtcvad 在 >=500ms 静音处切分音频（原能量最低点切割常把句子切断） | <=0.3.1 | 上游 `split_audio_into_chunks` 采用 VAD 分段 |
+| `aligner_contract.py` | ForcedAligner 被 `fix_timestamp` 改写的乱序时间戳标 NaN（JSON null），不返回推算的词时码 | 0.6.13 | 上游 `parse_timestamp` 自带修复标记 |
 
 **Patch 管理**：`patches/__init__.py` 的 `apply_all()` 统一加载所有 patch，`run_server.py` 调用后再启动 server。各 patch 目标不同模块，加载顺序无关。
 

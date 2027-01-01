@@ -9,3 +9,4 @@ def apply_all():
     from patches import audio_io_fix  # noqa: F401 — _audio_io.read (AMR/AWB)
     from patches import generate_enhance  # noqa: F401 — Qwen3ASRModel.generate
     from patches import vad_chunking  # noqa: F401 — split_audio_into_chunks
+    from patches import aligner_contract  # noqa: F401 — ForceAlignProcessor.parse_timestamp

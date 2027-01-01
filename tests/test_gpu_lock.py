@@ -250,6 +250,7 @@ class TestStreamDisconnectReleasesGpuLock:
 
         fake = _FakeStreamModel()
         monkeypatch.setattr(model_provider, "load_model", lambda name: fake)
+        monkeypatch.setattr(sd, "_prefetch_model", lambda provider, name: None)  # 假模型名不触发 HF 下载
         # 若锁泄漏，后续请求 3s 内失败（503），而不是挂 300s
         monkeypatch.setattr(sd, "_GPU_LOCK_TIMEOUT_SEC", 3)
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # spool 文件落入 tmp_path，便于断言清理

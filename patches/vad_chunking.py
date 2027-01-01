@@ -36,6 +36,37 @@ def _resample_linear(wav, sr_orig, sr_target):
     return wav[idx_floor] * (1 - frac) + wav[idx_ceil] * frac
 
 
+def _speech_frame_flags(wav_16k):
+    """Per-frame speech flags from webrtcvad (mode 3, 30ms frames).
+
+    Args:
+        wav_16k: Float32 audio at 16kHz, normalized to [-1.0, 1.0].
+
+    Returns:
+        Bool numpy array with one flag per full 30ms frame; empty when the
+        audio is shorter than one frame.
+    """
+    vad = webrtcvad.Vad(3)  # most aggressive mode
+
+    # float32 → int16 with overflow protection
+    wav_clipped = np.clip(wav_16k, -1.0, 1.0)
+    wav_int16 = (wav_clipped * 32767).astype(np.int16)
+
+    # Scan full frames only — skip tail shorter than one frame
+    n_frames = len(wav_int16) // _VAD_FRAME_SAMPLES
+    is_speech = np.zeros(n_frames, dtype=bool)
+    for i in range(n_frames):
+        start = i * _VAD_FRAME_SAMPLES
+        frame_bytes = wav_int16[start : start + _VAD_FRAME_SAMPLES].tobytes()
+        is_speech[i] = vad.is_speech(frame_bytes, _VAD_SAMPLE_RATE)
+    return is_speech
+
+
+def has_speech(wav_16k):
+    """True if webrtcvad finds at least one speech frame (mode 3, 30ms frames)."""
+    return bool(_speech_frame_flags(wav_16k).any())
+
+
 def _detect_silence_regions(wav_16k):
     """Detect silence regions (>= 500ms) using webrtcvad.
 
@@ -46,23 +77,10 @@ def _detect_silence_regions(wav_16k):
         List of (start_sample, end_sample) tuples marking silence regions
         at 16kHz sample indices.
     """
-    vad = webrtcvad.Vad(3)  # most aggressive mode
-
-    # float32 → int16 with overflow protection
-    wav_clipped = np.clip(wav_16k, -1.0, 1.0)
-    wav_int16 = (wav_clipped * 32767).astype(np.int16)
-
-    # Scan frames — skip tail shorter than one frame
-    n_frames = (len(wav_int16) - _VAD_FRAME_SAMPLES + 1) // _VAD_FRAME_SAMPLES
+    is_speech = _speech_frame_flags(wav_16k)
+    n_frames = len(is_speech)
     if n_frames <= 0:
         return []
-
-    # Build per-frame speech flags
-    is_speech = np.zeros(n_frames, dtype=bool)
-    for i in range(n_frames):
-        start = i * _VAD_FRAME_SAMPLES
-        frame_bytes = wav_int16[start : start + _VAD_FRAME_SAMPLES].tobytes()
-        is_speech[i] = vad.is_speech(frame_bytes, _VAD_SAMPLE_RATE)
 
     # Find contiguous silence runs >= threshold
     min_silence_frames = _SILENCE_THRESHOLD_MS // _VAD_FRAME_MS  # 500/30 ≈ 16 frames
