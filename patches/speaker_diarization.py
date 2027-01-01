@@ -97,8 +97,8 @@ class SpeakerDiarizer:
             bytes → write to tempfile → torchaudio.load (backward compat).
 
         Tempfile suffix from filename/path helps ffmpeg sniff container format
-        (critical for M4A/MP4 whose moov atom needs seek — same root cause as
-        patches/audio_io_fix.py).
+        (critical for M4A/MP4 whose moov atom needs seek; mlx-audio 0.6.x writes
+        bytes to a tempfile inside _decode_ffmpeg, so this is handled upstream).
         """
         import torchaudio
 

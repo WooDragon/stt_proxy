@@ -13,7 +13,7 @@ class TestAmrAwbReadRouting:
     """Test that .amr/.awb extensions are routed to ffmpeg via _read_patched."""
 
     def _apply_patch(self):
-        """Import audio_io_fix to ensure both patches are applied."""
+        """Import audio_io_fix to ensure the patch is applied."""
         import patches.audio_io_fix  # noqa: F401 — side-effect import
 
     def test_amr_ext_calls_decode_ffmpeg(self):
@@ -26,7 +26,7 @@ class TestAmrAwbReadRouting:
                           return_value=(fake_samples, 16000, 1)) as mock_ffmpeg:
             result = _audio_io.read("/tmp/test.amr")
 
-        mock_ffmpeg.assert_called_once_with("/tmp/test.amr")
+        mock_ffmpeg.assert_called_once_with("/tmp/test.amr", sample_rate=None, nchannels=None, duration=None)
         audio, sr = result
         assert sr == 16000
 
@@ -40,7 +40,7 @@ class TestAmrAwbReadRouting:
                           return_value=(fake_samples, 8000, 1)) as mock_ffmpeg:
             result = _audio_io.read("/tmp/recording.AWB")  # uppercase extension
 
-        mock_ffmpeg.assert_called_once_with("/tmp/recording.AWB")
+        mock_ffmpeg.assert_called_once_with("/tmp/recording.AWB", sample_rate=None, nchannels=None, duration=None)
         audio, sr = result
         assert sr == 8000
 
@@ -54,7 +54,7 @@ class TestAmrAwbReadRouting:
                    return_value=sentinel) as mock_orig:
             result = _audio_io.read("/tmp/test.wav")
 
-        mock_orig.assert_called_once_with("/tmp/test.wav", always_2d=False, dtype="float64")
+        mock_orig.assert_called_once_with("/tmp/test.wav", always_2d=False, dtype="float64", sample_rate=None, nchannels=None, duration=None)
         assert result is sentinel
 
     def test_dtype_float32_conversion(self):
@@ -95,5 +95,17 @@ class TestAmrAwbReadRouting:
             audio, _ = _audio_io.read("/tmp/test.amr", always_2d=True, dtype="int16")
 
         assert audio.shape == (100, 1)
+
+    def test_upstream_kwargs_forwarded_to_ffmpeg(self):
+        """sample_rate/nchannels/duration reach _decode_ffmpeg (mlx-audio 0.6.x passes them)."""
+        self._apply_patch()
+        import mlx_audio.audio_io as _audio_io
+
+        fake_samples = np.zeros(16000, dtype=np.int16)
+        with patch.object(_audio_io, "_decode_ffmpeg",
+                          return_value=(fake_samples, 16000, 1)) as mock_ffmpeg:
+            _audio_io.read("/tmp/test.amr", sample_rate=16000, nchannels=1, duration=2.0)
+
+        mock_ffmpeg.assert_called_once_with("/tmp/test.amr", sample_rate=16000, nchannels=1, duration=2.0)
 
 

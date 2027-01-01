@@ -1,2 +1,2 @@
-mlx-audio[stt]>=0.3.1
+mlx-audio[stt]==0.6.13
 scikit-learn>=1.0

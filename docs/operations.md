@@ -316,7 +316,7 @@ Apple Silicon 各芯片推理速度预期（Qwen3-ASR-1.7B-8bit）：
 
 | Patch | 修复 | 影响版本 | 移除条件 |
 |-------|------|----------|----------|
-| `audio_io_fix.py` | M4A/AAC 文件 pipe stdin 不可 seek 导致 ffmpeg 解码 0 采样点 | <=0.3.1 | 上游 `_decode_ffmpeg` 改为 tempfile |
+| `audio_io_fix.py` | 将 .amr/.awb 路由到 ffmpeg（上游 read() 不支持），透传 sample_rate/nchannels/duration | 0.6.x（上游仍不支持 AMR/AWB） | 上游 read() 原生支持 AMR/AWB |
 | `generate_enhance.py` | language 默认 Chinese（原 English）；注入 repetition_penalty 抑制重复幻觉；回填 STTOutput.language | <=0.3.1 | 上游修正默认 language 且回填 output.language |
 | `vad_chunking.py` | 用 webrtcvad 在 >=500ms 静音处切分音频（原能量最低点切割常把句子切断） | <=0.3.1 | 上游 `split_audio_into_chunks` 采用 VAD 分段 |
 

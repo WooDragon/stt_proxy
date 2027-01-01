@@ -26,7 +26,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```
 
 核心依赖：
-- **mlx-audio** >=0.3.1：提供 FastAPI server + STT 推理
+- **mlx-audio** ==0.6.13：提供 FastAPI server + STT 推理
 - **Qwen3-ASR-1.7B-8bit**：中文 ASR 模型（HuggingFace，mlx-community 量化版，缓存在项目本地 `models/`）
 - **WeSpeaker ResNet34-LM**：speaker embedding 模型（CoreML FP16，离线转换，缓存在 `models/wespeaker/`）
 - **scikit-learn**：AHC 聚类（speaker diarization）
@@ -53,7 +53,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ├── stop_service.sh         # 手动停止（SIGTERM + wait + SIGKILL）
 ├── patches/
 │   ├── __init__.py         # apply_all() 统一加载所有 monkey-patches
-│   ├── audio_io_fix.py     # M4A/AAC pipe seek bug 修复（mlx-audio <=0.3.1）
+│   ├── audio_io_fix.py     # AMR/AWB 路由（上游 mlx-audio 0.6.13 不支持 amr/awb）
 │   ├── generate_enhance.py # generate() 默认参数修正 + 重复抑制 + language 回填
 │   ├── vad_chunking.py     # VAD 驱动音频分段（替换能量分段）
 │   ├── speaker_diarization.py # SpeakerDiarizer（CoreML embedding + AHC 聚类）
