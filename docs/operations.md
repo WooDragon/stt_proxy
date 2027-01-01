@@ -224,6 +224,7 @@ curl -X POST http://localhost:10241/v1/audio/transcriptions \
 
 - 单位：秒；相对本次上传音频零点；保留 3 位小数；时间网格为模型的 80 ms（`timestamp_segment_time`），不是毫秒精度。
 - 粒度：中文按单字；英文按空白或标点切出的字母数字串为一个 token（如 `GPT-4 是 AI` → `GPT`,`4`,`是`,`AI`；`state-of-the-art` → `state`,`of`,`the`,`art`；`3.5` → `3`,`5`；`don't` 整个为一个 token）；标点与空白不进入 items。
+- 撇号：仅 ASCII `'` 视为词内字符并保留（`don't` 整个为一个 token；`'hello'` 会连同引号成为一个 token）；弯撇号 `’` 按标点切分（`don’t` → `don`,`t`）。
 - 语言范围：契约覆盖中文、英文及中英混合。对齐固定使用中英混合分词（CJK 按字，其余字母数字连续串按 token），`language=English` 与省略 `language` 结果一致；其他语言未验证。
 - 回指原文：items 是按原文顺序出现的连续子串（跳过标点空白）。从左到右用游标 `text.find(item["text"], pos)` 映射回原文下标；重复短语按出现顺序一一对应（游标法可区分第二次出现）。
 - 可用于定位的只有对齐响应的 `items[].start_time / end_time`（声学对齐）：
@@ -255,7 +256,7 @@ curl -X POST http://localhost:10241/v1/audio/transcriptions \
   - en（`The quick brown fox jumps over the lazy dog. I'm sure it's 3.5 today.`）：15 tokens（`3.5` → `3`,`5`，`I'm` / `it's` 完整）；边界误差 s1 +0.040 / -0.052 s，s2 +0.008 / -0.050 s
   - mixed（`今天天气很好。The quick brown fox jumps over the lazy dog.`）：15 tokens（6 汉字 + 9 英文词）；边界误差中文句 -0.040 / +0.008 s，英文句 -0.012 / -0.024 s
   - 中文对照（`今天天气很好。`，请求带 `language=English`）：6 tokens，边界误差 -0.040 / +0.008 s
-  - 三组均 0 个 null、时间单调且在 [0, 时长] 内、全部落在 80 ms 网格、游标回指无失踪；`language=English` 与不传 `language` 逐 item 完全相等
+  - 三组均 0 个 null、时间单调且在 [0, 时长] 内、全部落在 80 ms 网格、游标回指无失踪；en / mixed 两组中 `language=English` 与不传 `language` 逐 item 完全相等
 
 ## HTTP 错误码参考
 

@@ -640,8 +640,8 @@ class TestAlignerEndpoint:
                 encode_calls.append((text, language))
                 return list(text or "") or ["fallback"]
 
-        def generate(wav, **kwargs):
-            generate_calls.append(kwargs)
+        def generate(wav, text=None, language=None, **kwargs):
+            generate_calls.append({"text": text, "language": language, **kwargs})
             return None
 
         return SimpleNamespace(aligner_processor=_FakeProcessor(), generate=generate)
