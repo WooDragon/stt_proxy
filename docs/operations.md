@@ -203,7 +203,7 @@ sudo powermetrics --samplers gpu_power -n 5 -i 1000
 给定同一段音频和已有转写文本，返回逐字/词的起止秒（声学对齐）。复用 `POST /v1/audio/transcriptions`，不新增端点，不改变默认 ASR 响应。
 
 - 支持版本：mlx-audio 0.6.13，模型 `mlx-community/Qwen3-ForcedAligner-0.6B-8bit`（约 1.2GB，首次使用自动下载到 `models/`）
-- 请求：`stream=false`、`diarize=false`（或省略）、`language=Chinese`（省略时 wrapper 默认 Chinese；上游默认是 English）、`text=<原始转写文本>`（必填）
+- 请求：`stream=false`、`diarize=false`（或省略）、`text=<原始转写文本>`（必填）；`language` 可省略，对齐分词固定为中英混合规则，客户端传入的 `language` 不影响分词结果
 
 ```bash
 curl -X POST http://localhost:10241/v1/audio/transcriptions \
@@ -223,8 +223,8 @@ curl -X POST http://localhost:10241/v1/audio/transcriptions \
 ### 格式与语义
 
 - 单位：秒；相对本次上传音频零点；保留 3 位小数；时间网格为模型的 80 ms（`timestamp_segment_time`），不是毫秒精度。
-- 粒度：中文按单字；连续英文字母/数字聚成一个 token（如 `GPT-4 是 AI` → `GPT`,`4`,`是`,`AI`）；标点与空白不进入 items。
-- 语言范围：契约只对 `language=Chinese`（默认值）保证。英文等空格分词语言的分词会删除标点，items 可能不再是原文连续子串，游标回指不保证。日语、韩语需要未随本项目安装的分词依赖（`nagisa` / `soynlp`），当前返回 500。
+- 粒度：中文按单字；英文按空白或标点切出的字母数字串为一个 token（如 `GPT-4 是 AI` → `GPT`,`4`,`是`,`AI`；`state-of-the-art` → `state`,`of`,`the`,`art`；`3.5` → `3`,`5`；`don't` 整个为一个 token）；标点与空白不进入 items。
+- 语言范围：契约覆盖中文、英文及中英混合。对齐固定使用中英混合分词（CJK 按字，其余字母数字连续串按 token），`language=English` 与省略 `language` 结果一致；其他语言未验证。
 - 回指原文：items 是按原文顺序出现的连续子串（跳过标点空白）。从左到右用游标 `text.find(item["text"], pos)` 映射回原文下标；重复短语按出现顺序一一对应（游标法可区分第二次出现）。
 - 可用于定位的只有对齐响应的 `items[].start_time / end_time`（声学对齐）：
   - ASR 响应的 `segments[].start/end` 是 VAD 分块边界（chunk 级，默认 `chunk_duration=30s`），不能用于句级定位；
@@ -251,6 +251,11 @@ curl -X POST http://localhost:10241/v1/audio/transcriptions \
 - 所有时间单调、在 [0, 时长] 内且落在 80 ms 网格上；游标回指定位到第二次出现。
 - 文本与音频不符（文本“明天去公园。”配整段音频）：返回 200，部分 item 为 null（被修复标记），其余仍给出时间——null 不能证明文本与音频匹配。
 - 首次对齐请求包含模型加载耗时 2.98 s，期间 `/v1/models` 毫秒级响应（加载已移出 event loop）。
+- 英文与中英混合（同机隔离副本 e2e；英文声音 `say -v Samantha`，中文 `say -v Tingting`，前导静音 1.0 s、句间 0.5 s、裁静音后两端各补 20 ms）：
+  - en（`The quick brown fox jumps over the lazy dog. I'm sure it's 3.5 today.`）：15 tokens（`3.5` → `3`,`5`，`I'm` / `it's` 完整）；边界误差 s1 +0.040 / -0.052 s，s2 +0.008 / -0.050 s
+  - mixed（`今天天气很好。The quick brown fox jumps over the lazy dog.`）：15 tokens（6 汉字 + 9 英文词）；边界误差中文句 -0.040 / +0.008 s，英文句 -0.012 / -0.024 s
+  - 中文对照（`今天天气很好。`，请求带 `language=English`）：6 tokens，边界误差 -0.040 / +0.008 s
+  - 三组均 0 个 null、时间单调且在 [0, 时长] 内、全部落在 80 ms 网格、游标回指无失踪；`language=English` 与不传 `language` 逐 item 完全相等
 
 ## HTTP 错误码参考
 
