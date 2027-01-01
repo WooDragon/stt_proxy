@@ -22,18 +22,24 @@ import os
 import tempfile
 import threading
 
+import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from typing import Optional
 
 from patches.speaker_diarization import SpeakerDiarizer, assign_speakers
+from patches.vad_chunking import has_speech
 
 logger = logging.getLogger("stt_proxy.diarize")
 
 # ── Upload size limit ────────────────────────────────────────────────────
 _MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(500 * 1024 * 1024)))  # 500MB
 _SPOOL_CHUNK_SIZE = 64 * 1024  # 64KB read chunks
+
+# ── Forced aligner contract (issue #12) ──
+_ALIGNER_MAX_DURATION_SEC = 300.0
+_ALIGNER_SAMPLE_RATE = 16000
 
 # ── GPU 串行化锁 ──────────────────────────────────────────────────────────────
 # Metal GPU 不支持并发 command buffer 编码，asyncio.Lock 串行所有 generate/diarize
@@ -63,6 +69,7 @@ _AUDIO_RUNTIME_MARKERS = (
     "No audio streams found",
     "ffprobe failed:",
     "ffmpeg decoding failed:",
+    "ffmpeg decoded no audio samples",
 )
 _AUDIO_VALUE_MARKERS = (
     "Unable to detect audio format",
@@ -194,6 +201,29 @@ def _safe_remove(path: str):
         pass
 
 
+def _is_forced_aligner(stt_model) -> bool:
+    """Duck-type check for upstream ForcedAlignerModel (exposes aligner_processor)."""
+    return hasattr(stt_model, "aligner_processor")
+
+
+def _decode_aligner_audio(path: str):
+    """Decode up to _ALIGNER_MAX_DURATION_SEC + 1 s of mono 16 kHz float32 audio.
+
+    Bounded memory: decoding stops at the limit, so >300 s uploads can be
+    rejected without decoding the whole file.
+    """
+    from mlx_audio.audio_io import read as audio_read
+
+    audio, _sr = audio_read(
+        path,
+        dtype="float32",
+        sample_rate=_ALIGNER_SAMPLE_RATE,
+        nchannels=1,
+        duration=_ALIGNER_MAX_DURATION_SEC + 1,
+    )
+    return np.asarray(audio, dtype=np.float32).reshape(-1)
+
+
 async def _acquire_gpu_or_503() -> None:
     """在 event loop 内获取 GPU 锁，超时则抛 HTTPException(503)。
 
@@ -223,6 +253,28 @@ async def _acquire_gpu_or_timeout() -> None:
         raise TimeoutError(
             f"GPU busy — diarization queued for over {_GPU_LOCK_TIMEOUT_SEC}s"
         )
+
+
+def _prefetch_model(model_provider, model: str) -> None:
+    """Download a missing model outside the GPU lock (network/disk only)."""
+    if model in model_provider.models:
+        return
+    from mlx_audio.utils import get_model_path
+
+    get_model_path(model)
+
+
+async def _load_model_or_503(model_provider, model: str):
+    """Load model off the event loop: prefetch outside the GPU lock, load inside it."""
+    if model in model_provider.models:
+        # Cache hit: plain dict lookup, no GPU work, no lock needed.
+        return model_provider.load_model(model)
+    await asyncio.to_thread(_prefetch_model, model_provider, model)
+    await _acquire_gpu_or_503()
+    try:
+        return await asyncio.to_thread(model_provider.load_model, model)
+    finally:
+        _get_gpu_lock().release()
 
 
 def _generate_stream(stt_model, tmp_path: str, gen_kwargs: dict):
@@ -306,6 +358,55 @@ async def _stream_ndjson(stt_model, tmp_path: str, gen_kwargs: dict):
     return body()
 
 
+async def _handle_aligner_request(stt_model, tmp_path: str, text, language, gen_kwargs: dict):
+    """Forced-aligner path (stream=false, diarize=false): validate and align.
+
+    Response body is one JSON object: {"items": [{text, start_time, end_time}]}.
+    start_time/end_time are null for items whose timestamps upstream repaired
+    (NaN after patches/aligner_contract.py) and for all items when VAD finds no
+    speech. Raises HTTPException(400) for contract violations.
+    """
+    from mlx_audio.server import sanitize_for_json
+    from mlx_audio.stt.models.qwen3_asr.qwen3_asr import normalize_language
+
+    lang = normalize_language(language) or language
+    words = stt_model.aligner_processor.encode_timestamp(text or "", lang)[0]
+    if not words:
+        raise HTTPException(
+            status_code=400,
+            detail="text is required for forced-aligner models and must contain at least one alignable token",
+        )
+
+    wav = await asyncio.to_thread(_decode_aligner_audio, tmp_path)
+    if len(wav) > int(_ALIGNER_MAX_DURATION_SEC * _ALIGNER_SAMPLE_RATE):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Audio exceeds forced-aligner limit of {int(_ALIGNER_MAX_DURATION_SEC)}s; "
+                "split into <=300s windows at ASR segment boundaries"
+            ),
+        )
+
+    if not await asyncio.to_thread(has_speech, wav):
+        payload = {
+            "items": [
+                {"text": w, "start_time": None, "end_time": None} for w in words
+            ]
+        }
+    else:
+        await _acquire_gpu_or_503()
+        try:
+            result = await asyncio.to_thread(stt_model.generate, wav, **gen_kwargs)
+        finally:
+            _get_gpu_lock().release()
+        payload = sanitize_for_json(result)
+
+    content = json.dumps(payload) + "\n"
+    response = Response(content=content, media_type="application/x-ndjson")
+    response.background = BackgroundTask(_safe_remove, tmp_path)
+    return response
+
+
 # ── Route setup ──────────────────────────────────────────────────────────
 
 def setup(app: FastAPI):
@@ -385,7 +486,22 @@ def setup(app: FastAPI):
         tmp_path, file_size = await _spool_to_tempfile(file, _MAX_UPLOAD_BYTES)
 
         try:
-            stt_model = model_provider.load_model(model)
+            stt_model = await _load_model_or_503(model_provider, model)
+
+            is_aligner = _is_forced_aligner(stt_model)
+            if is_aligner:
+                if want_diarize:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="diarize=true is not supported for forced-aligner models",
+                    )
+                if stream:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="stream=true is not supported for forced-aligner models; use stream=false",
+                    )
+                if not language:
+                    language = "Chinese"
 
             # Build generate() kwargs from Form params (dynamic signature filter)
             form_params = dict(
@@ -395,6 +511,11 @@ def setup(app: FastAPI):
                 text=text,
             )
             gen_kwargs = _build_gen_kwargs(stt_model, form_params)
+
+            if is_aligner:
+                return await _handle_aligner_request(
+                    stt_model, tmp_path, text, language, gen_kwargs
+                )
 
             if not want_diarize:
                 # ── Non-diarize path ──
