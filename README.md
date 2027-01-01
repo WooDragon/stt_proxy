@@ -68,7 +68,7 @@ python scripts/convert_wespeaker.py
 
 ### 强制对齐（字级时间戳）
 
-给定同一段音频和已有转写文本，返回每个字/词的起止秒（声学对齐）。与转写共用同一端点，`model` 换成配套的 Qwen3-ForcedAligner 模型并带上 `text`：
+给定同一段音频和已有转写文本，返回每个字/词的起止秒（声学对齐）。支持中文、英文及中英混合；`language` 可省略（对齐分词固定为中英混合规则，传入值不影响结果）。与转写共用同一端点，`model` 换成配套的 Qwen3-ForcedAligner 模型并带上 `text`：
 
 ```bash
 curl -X POST http://localhost:10241/v1/audio/transcriptions \
@@ -85,6 +85,7 @@ curl -X POST http://localhost:10241/v1/audio/transcriptions \
 {"items": [{"text": "今", "start_time": 0.96, "end_time": 1.2}, {"text": "天", "start_time": 1.2, "end_time": 1.44}]}
 ```
 
+- 分词：中文按字；英文按词（连字符/小数点处拆分：`state-of-the-art` → `state`,`of`,`the`,`art`，`3.5` → `3`,`5`，`don't` 保持完整（仅 ASCII `'` 视为词内字符））；标点不进 items。
 - 首次使用需下载对齐模型（约 1.2GB，自动缓存到 `models/`）。
 - 音频单次上限 300 秒；某 item 的 `start_time`/`end_time` 为 `null` 表示该字时间不可信（无语音，或上游修复过乱序时间戳），客户端应退回粗粒度定位。
 - 完整的格式语义、回退规则与实测精度见 [docs/operations.md](docs/operations.md)。

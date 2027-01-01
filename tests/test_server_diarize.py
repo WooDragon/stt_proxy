@@ -476,7 +476,7 @@ class TestHandleAlignerRequest:
         path = self._tmp_audio(tmp_path)
         for text in ("", None, "，。！"):
             with pytest.raises(HTTPException) as exc_info:
-                asyncio.run(sd._handle_aligner_request(model, path, text, "Chinese", {}))
+                asyncio.run(sd._handle_aligner_request(model, path, text, {}))
             assert exc_info.value.status_code == 400
             assert "text" in exc_info.value.detail
 
@@ -492,7 +492,7 @@ class TestHandleAlignerRequest:
         model = _aligner_model(generate=lambda *a, **k: calls.append(a))
         with pytest.raises(HTTPException) as exc_info:
             asyncio.run(sd._handle_aligner_request(
-                model, self._tmp_audio(tmp_path), "你好", "Chinese", {},
+                model, self._tmp_audio(tmp_path), "你好", {},
             ))
         assert exc_info.value.status_code == 400
         assert calls == []
@@ -507,7 +507,7 @@ class TestHandleAlignerRequest:
         model = _aligner_model(generate=lambda *a, **k: calls.append(a))
 
         response = asyncio.run(sd._handle_aligner_request(
-            model, self._tmp_audio(tmp_path), "你好", "Chinese", {},
+            model, self._tmp_audio(tmp_path), "你好", {},
         ))
 
         words = model.aligner_processor.encode_timestamp("你好", "Chinese")[0]
@@ -537,8 +537,8 @@ class TestHandleAlignerRequest:
 
         model = _aligner_model(generate=generate)
         response = asyncio.run(sd._handle_aligner_request(
-            model, self._tmp_audio(tmp_path), "你好", "Chinese",
-            {"language": "Chinese", "text": "你好"},
+            model, self._tmp_audio(tmp_path), "你好",
+            {"text": "你好"},
         ))
 
         assert seen == {"len": 16000, "kwargs": {"language": "Chinese", "text": "你好"}, "locked": True}
@@ -560,7 +560,7 @@ class TestHandleAlignerRequest:
         model = _aligner_model(generate=generate)
         with pytest.raises(RuntimeError):
             asyncio.run(sd._handle_aligner_request(
-                model, self._tmp_audio(tmp_path), "你好", "Chinese", {},
+                model, self._tmp_audio(tmp_path), "你好", {},
             ))
         assert sd._gpu_lock.locked() is False
 
@@ -572,7 +572,7 @@ class TestHandleAlignerRequest:
         model = _aligner_model(generate=lambda *a, **k: None)
         path = self._tmp_audio(tmp_path)
 
-        response = asyncio.run(sd._handle_aligner_request(model, path, "你好", "Chinese", {}))
+        response = asyncio.run(sd._handle_aligner_request(model, path, "你好", {}))
         assert response.background is not None
         asyncio.run(response.background())
         assert not os.path.exists(path)
@@ -627,5 +627,66 @@ class TestAlignerEndpoint:
         items = resp.json()["items"]
         assert [item["text"] for item in items] == ["你", "好"]
         assert all(item["start_time"] is None and item["end_time"] is None for item in items)
+
+    # ── 分词 language 固定为 Chinese：客户端 language 对对齐分词无效 ──
+
+    @staticmethod
+    def _spy_model(encode_calls, generate_calls):
+        """Duck-typed aligner with recording processor; generate records kwargs."""
+        from types import SimpleNamespace
+
+        class _FakeProcessor:
+            def encode_timestamp(self, text, language):
+                encode_calls.append((text, language))
+                return list(text or "") or ["fallback"]
+
+        def generate(wav, text=None, language=None, **kwargs):
+            generate_calls.append({"text": text, "language": language, **kwargs})
+            return None
+
+        return SimpleNamespace(aligner_processor=_FakeProcessor(), generate=generate)
+
+    def _speech_client(self, monkeypatch, encode_calls, generate_calls):
+        import numpy as np
+        from fastapi import FastAPI, File, Form, UploadFile
+        from fastapi.testclient import TestClient
+        from mlx_audio.server import model_provider
+        import patches.server_diarize as sd
+
+        model = self._spy_model(encode_calls, generate_calls)
+        monkeypatch.setattr(model_provider, "load_model", lambda name: model)
+        monkeypatch.setattr(sd, "_prefetch_model", lambda provider, name: None)
+        monkeypatch.setattr(sd, "has_speech", lambda wav: True)
+        monkeypatch.setattr(sd, "_decode_aligner_audio", lambda path: np.zeros(16000, dtype=np.float32))
+        sd._gpu_lock = None
+
+        app = FastAPI()
+
+        @app.post("/v1/audio/transcriptions")
+        async def _original(file: UploadFile = File(...), model: str = Form(...)):
+            raise AssertionError("original handler must be replaced by setup()")
+
+        sd.setup(app)
+        return TestClient(app)
+
+    def test_client_language_ignored_tokenizes_as_chinese(self, monkeypatch):
+        encode_calls, generate_calls = [], []
+        client = self._speech_client(monkeypatch, encode_calls, generate_calls)
+
+        resp = self._post(client, text="你好", stream="false", language="English")
+
+        assert resp.status_code == 200
+        assert encode_calls and encode_calls[0][1] == "Chinese"
+        assert generate_calls and generate_calls[0]["language"] == "Chinese"
+
+    def test_default_language_tokenizes_as_chinese(self, monkeypatch):
+        encode_calls, generate_calls = [], []
+        client = self._speech_client(monkeypatch, encode_calls, generate_calls)
+
+        resp = self._post(client, text="你好", stream="false")
+
+        assert resp.status_code == 200
+        assert encode_calls and encode_calls[0][1] == "Chinese"
+        assert generate_calls and generate_calls[0]["language"] == "Chinese"
 
 
