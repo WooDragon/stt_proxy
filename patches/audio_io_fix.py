@@ -1,50 +1,22 @@
-"""Monkey-patch: mlx-audio audio_io format-routing fixes.
+"""Monkey-patch: mlx-audio audio_io AMR/AWB format routing.
 
-Patch 1 — _decode_ffmpeg M4A/AAC pipe seek bug (mlx-audio <= 0.3.1):
-    Bug:  _decode_ffmpeg pipes bytes via stdin (pipe:0) to ffmpeg.
-          MP4/M4A containers need seekable input — moov atom sits at EOF,
-          ffmpeg can't seek on a pipe, silently returns 0 samples.
-    Fix:  bytes → tempfile → file path, then call original _decode_ffmpeg.
-    Drop: when upstream _decode_ffmpeg handles bytes via tempfile.
+Bug:  mlx-audio only routes .m4a/.aac extensions to ffmpeg; .amr/.awb fall
+      through to miniaudio which cannot decode AMR → DecodeError.
+Fix:  read() wrapper routes _FFMPEG_EXTS to _decode_ffmpeg before falling
+      through to the original implementation. Upstream keyword arguments
+      (sample_rate, nchannels, duration) are forwarded unchanged.
+Drop: when upstream read() adds native AMR/AWB support.
 
-Patch 2 — read() AMR/AWB format routing:
-    Bug:  mlx-audio only routes .m4a/.aac extensions to ffmpeg; .amr/.awb
-          fall through to miniaudio which cannot decode AMR → DecodeError.
-    Fix:  read() wrapper routes _FFMPEG_EXTS to _decode_ffmpeg before
-          falling through to the original implementation.
-    Drop: when upstream read() adds native AMR/AWB support.
+Removed: the M4A/AAC pipe-seek patch (mlx-audio <= 0.3.1). Upstream 0.6.x
+      already writes bytes to a tempfile inside _decode_ffmpeg, and the old
+      wrapper rejected the keyword arguments upstream passes to it.
 """
 
-import os
-import tempfile
 from pathlib import Path
 
 import numpy as np
 
 import mlx_audio.audio_io as _audio_io
-
-# ── Patch 1: _decode_ffmpeg bytes input via tempfile ─────────────────────────
-
-_original_decode_ffmpeg = _audio_io._decode_ffmpeg
-
-
-def _decode_ffmpeg_patched(input_data):
-    """Wrap _decode_ffmpeg: bytes input writes to tempfile for seekable read."""
-    if not isinstance(input_data, bytes):
-        return _original_decode_ffmpeg(input_data)
-
-    fd, tmp_path = tempfile.mkstemp(suffix=".audio")
-    try:
-        os.write(fd, input_data)
-        os.close(fd)
-        return _original_decode_ffmpeg(tmp_path)
-    finally:
-        os.unlink(tmp_path)
-
-
-_audio_io._decode_ffmpeg = _decode_ffmpeg_patched
-
-# ── Patch 2: read() AMR/AWB extension routing ────────────────────────────────
 
 # Extensions that need ffmpeg but mlx-audio's read() doesn't route to it.
 _FFMPEG_EXTS = frozenset(("amr", "awb"))
@@ -52,7 +24,8 @@ _FFMPEG_EXTS = frozenset(("amr", "awb"))
 _original_read = _audio_io.read
 
 
-def _read_patched(file, always_2d=False, dtype="float64"):
+def _read_patched(file, always_2d=False, dtype="float64", sample_rate=None,
+                  nchannels=None, duration=None):
     """Wrap read(): route .amr/.awb extensions to ffmpeg.
 
     mlx-audio's read() only routes .m4a/.aac to ffmpeg; AMR/AWB would fall
@@ -66,6 +39,9 @@ def _read_patched(file, always_2d=False, dtype="float64"):
         file: Path to the audio file or a BytesIO object.
         always_2d: If True, always return a 2D array (samples, channels).
         dtype: Data type for the output array ('float32', 'float64', 'int16').
+        sample_rate: Optional target sample rate (forwarded to ffmpeg).
+        nchannels: Optional target channel count (forwarded to ffmpeg).
+        duration: Optional seconds to read from the start (forwarded to ffmpeg).
 
     Returns:
         Tuple of (audio_data, sample_rate).
@@ -73,19 +49,30 @@ def _read_patched(file, always_2d=False, dtype="float64"):
     if isinstance(file, (str, Path)):
         ext = Path(file).suffix.lstrip(".").lower()
         if ext in _FFMPEG_EXTS:
-            # _decode_ffmpeg is already patched above; file-path input is fine
-            samples, sample_rate, nchannels = _audio_io._decode_ffmpeg(str(file))
-            if nchannels > 1:
-                samples = samples.reshape(-1, nchannels)
+            samples, out_rate, out_channels = _audio_io._decode_ffmpeg(
+                str(file),
+                sample_rate=sample_rate,
+                nchannels=nchannels,
+                duration=duration,
+            )
+            if out_channels > 1:
+                samples = samples.reshape(-1, out_channels)
             if dtype in ("float32", "float64"):
                 samples = samples.astype(dtype) / 32768.0
             elif dtype != "int16":
                 samples = samples.astype(dtype)
             if always_2d and samples.ndim == 1:
                 samples = samples[:, np.newaxis]
-            return samples, sample_rate
+            return samples, out_rate
 
-    return _original_read(file, always_2d=always_2d, dtype=dtype)
+    return _original_read(
+        file,
+        always_2d=always_2d,
+        dtype=dtype,
+        sample_rate=sample_rate,
+        nchannels=nchannels,
+        duration=duration,
+    )
 
 
 _audio_io.read = _read_patched
