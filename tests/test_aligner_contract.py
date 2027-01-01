@@ -3,6 +3,9 @@
 import math
 
 import numpy as np
+import pytest
+
+pytest.importorskip("mlx_audio.stt.models.qwen3_asr.qwen3_forced_aligner")
 
 from mlx_audio.stt.models.qwen3_asr.qwen3_forced_aligner import ForceAlignProcessor
 from patches.aligner_contract import _is_same_timestamp
@@ -119,3 +122,40 @@ class TestIsSameTimestamp:
     def test_nan_versus_number(self):
         assert _is_same_timestamp(float("nan"), 3) is False
         assert _is_same_timestamp(3, float("nan")) is False
+
+
+# ---------------------------------------------------------------------------
+# Test: upstream ForceAlignProcessor.encode_timestamp — 中英混合分词契约
+# ---------------------------------------------------------------------------
+
+class TestChineseMixedTokenization:
+    """language=Chinese（中英混合规则）：items 均为原文连续子串，游标单调前进。
+
+    CJK 按字切分；Latin/数字连续串为一个 token；标点丢弃。
+    对照 language=English 的空格分词（clean_token 删除连字符/小数点，
+    items 不再是原文连续子串）。
+    """
+
+    _SAMPLES = [
+        "今天天气很好。",
+        "GPT-4 是 AI，对吧？",
+        "版本 3.5 发布于 2026 年。",
+        "state-of-the-art models don't stop",
+        "I'm 25 years old, it's 3.5 today.",
+    ]
+
+    def test_tokens_are_contiguous_substrings_found_in_order(self):
+        """每个 token 都能在原文中按序找到，find 游标单调前进不回指。"""
+        processor = ForceAlignProcessor()
+        for text in self._SAMPLES:
+            words = processor.encode_timestamp(text, "Chinese")[0]
+            assert words, f"no tokens for {text!r}"
+            pos = 0
+            for w in words:
+                idx = text.find(w, pos)
+                assert idx != -1, (
+                    f"token {w!r} not found at/after pos={pos} in {text!r}; "
+                    f"tokens={words!r}"
+                )
+                assert idx >= pos
+                pos = idx + len(w)

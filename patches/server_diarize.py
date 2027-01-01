@@ -40,6 +40,11 @@ _SPOOL_CHUNK_SIZE = 64 * 1024  # 64KB read chunks
 # ── Forced aligner contract (issue #12) ──
 _ALIGNER_MAX_DURATION_SEC = 300.0
 _ALIGNER_SAMPLE_RATE = 16000
+# 强制对齐分词固定为中英混合规则（CJK 按字，Latin/数字连续串为 token）。
+# 上游 language=English 走空格分词，clean_token 会删除连字符与小数点
+# （state-of-the-art → stateoftheart，3.5 → 35），items 不再是原文连续子串，
+# 游标回指失效。客户端传入的 language 对对齐分词无效。
+_ALIGNER_TOKENIZE_LANGUAGE = "Chinese"
 
 # ── GPU 串行化锁 ──────────────────────────────────────────────────────────────
 # Metal GPU 不支持并发 command buffer 编码，asyncio.Lock 串行所有 generate/diarize
@@ -358,19 +363,25 @@ async def _stream_ndjson(stt_model, tmp_path: str, gen_kwargs: dict):
     return body()
 
 
-async def _handle_aligner_request(stt_model, tmp_path: str, text, language, gen_kwargs: dict):
+async def _handle_aligner_request(stt_model, tmp_path: str, text, gen_kwargs: dict):
     """Forced-aligner path (stream=false, diarize=false): validate and align.
 
     Response body is one JSON object: {"items": [{text, start_time, end_time}]}.
     start_time/end_time are null for items whose timestamps upstream repaired
     (NaN after patches/aligner_contract.py) and for all items when VAD finds no
     speech. Raises HTTPException(400) for contract violations.
+
+    分词与 generate 均固定使用 _ALIGNER_TOKENIZE_LANGUAGE（中英混合规则），
+    客户端传入的 language 对对齐分词无效。
     """
     from mlx_audio.server import sanitize_for_json
-    from mlx_audio.stt.models.qwen3_asr.qwen3_asr import normalize_language
 
-    lang = normalize_language(language) or language
-    words = stt_model.aligner_processor.encode_timestamp(text or "", lang)[0]
+    # generate 内部同样以 language 选择分词规则，必须与分词调用保持一致
+    gen_kwargs["language"] = _ALIGNER_TOKENIZE_LANGUAGE
+
+    words = stt_model.aligner_processor.encode_timestamp(
+        text or "", _ALIGNER_TOKENIZE_LANGUAGE
+    )[0]
     if not words:
         raise HTTPException(
             status_code=400,
@@ -500,8 +511,6 @@ def setup(app: FastAPI):
                         status_code=400,
                         detail="stream=true is not supported for forced-aligner models; use stream=false",
                     )
-                if not language:
-                    language = "Chinese"
 
             # Build generate() kwargs from Form params (dynamic signature filter)
             form_params = dict(
@@ -514,7 +523,7 @@ def setup(app: FastAPI):
 
             if is_aligner:
                 return await _handle_aligner_request(
-                    stt_model, tmp_path, text, language, gen_kwargs
+                    stt_model, tmp_path, text, gen_kwargs
                 )
 
             if not want_diarize:
